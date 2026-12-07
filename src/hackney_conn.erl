@@ -3000,15 +3000,36 @@ recv_headers(#conn_data{parser = Parser} = Data, Headers) ->
             {error, Reason}
     end.
 
+%% @private A 204 or 304 response ends at the blank line after its headers, whatever
+%% Content-Length or Transfer-Encoding say (RFC 9112 6.3). A server that sends body bytes
+%% after one anyway would corrupt the next response on this connection, so close it in
+%% that case only. A clean 204 or 304 leaves the connection reusable.
+close_if_body_declared(#conn_data{response_headers = undefined} = Data) ->
+    Data#conn_data{socket = undefined};
+close_if_body_declared(#conn_data{response_headers = Headers} = Data) ->
+    Chunked = hackney_headers:get_value(<<"transfer-encoding">>, Headers, undefined) =/= undefined,
+    HasLength = case hackney_headers:get_value(<<"content-length">>, Headers, undefined) of
+                    undefined -> false;
+                    Value ->
+                        case parse_content_length(Value) of
+                            {ok, 0} -> false;
+                            _ -> true
+                        end
+                end,
+    case Chunked orelse HasLength of
+        true -> Data#conn_data{socket = undefined};
+        false -> Data
+    end.
+
 %% @private Read full response body
 read_full_body(#conn_data{method = <<"HEAD">>} = Data, Acc) ->
     %% HEAD requests have no body
     {ok, Acc, Data};
 read_full_body(#conn_data{status = Status} = Data, Acc) when Status =:= 204; Status =:= 304 ->
-    %% 204 No Content and 304 Not Modified have no body per RFC 7230 3.3.3
-    %% Force connection close to avoid corrupting subsequent requests if
-    %% a misbehaving server sent Content-Length or body data
-    {ok, Acc, Data#conn_data{socket = undefined}};
+    %% 204 No Content and 304 Not Modified have no body per RFC 9112 6.3.
+    %% Close the connection only if the server declared a body anyway, since
+    %% the bytes that follow would corrupt the next response.
+    {ok, Acc, close_if_body_declared(Data)};
 read_full_body(Data, Acc) ->
     read_full_body(Data, [Acc], byte_size(Acc)).
 
@@ -3143,10 +3164,9 @@ inflate_loop(Z, {Status, Output}, Acc, Size, Max) ->
 stream_body_chunk(#conn_data{method = <<"HEAD">>} = Data) ->
     {done, Data};
 stream_body_chunk(#conn_data{status = Status} = Data) when Status =:= 204; Status =:= 304 ->
-    %% 204 No Content and 304 Not Modified have no body per RFC 7230 3.3.3
-    %% Force connection close to avoid corrupting subsequent requests if
-    %% a misbehaving server sent Content-Length or body data
-    {done, Data#conn_data{socket = undefined}};
+    %% 204 No Content and 304 Not Modified have no body per RFC 9112 6.3.
+    %% Close the connection only if the server declared a body anyway.
+    {done, close_if_body_declared(Data)};
 stream_body_chunk(#conn_data{parser = Parser} = Data) ->
     case hackney_http:execute(Parser) of
         {more, NewParser, _Buffer} ->
